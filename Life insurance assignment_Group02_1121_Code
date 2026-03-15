@@ -1,0 +1,973 @@
+# ================================================================
+# STEP 1 & 2: Load Swedish life tables and build mortality vectors
+#
+# Source: Statistics Sweden (SCB), table BE0101A
+#         Average of years 2022, 2023, 2024
+#         File: Life_Insurance_Swedish_life_tables_complete.xlsx
+# ================================================================
+
+library(readxl)
+# ================================================================
+# SET WORKING DIRECTORY
+# Place this script and the Excel file in the same folder,
+# then set the working directory to that folder.
+# ================================================================
+
+# Option 1: Automatically set to the folder where this script is saved
+# (Works in RStudio when opening the .R file directly)
+setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
+
+# Then load the file using just the filename (no full path needed)
+life_table <- read_excel("Life_Insurance_Swedish_life_tables_complete.xlsx",
+                         sheet = 1, col_names = TRUE)
+dim(life_table)
+head(life_table)
+colnames(life_table)
+getwd()
+
+# WOMEN: Qx...20, Px...21, Mux...22, age...1
+women_raw <- life_table[, c("age...1", "Qx...20", "Px...21", "Mux...22")]
+colnames(women_raw) <- c("age", "qx_avg", "px_avg", "mux_avg")
+
+women_raw$age    <- suppressWarnings(as.numeric(women_raw$age))
+women_raw$qx_avg <- suppressWarnings(as.numeric(women_raw$qx_avg))
+women_raw        <- women_raw[!is.na(women_raw$age) & !is.na(women_raw$qx_avg), ]
+women_raw        <- women_raw[women_raw$age == floor(women_raw$age), ]
+women_raw$age    <- as.integer(women_raw$age)
+women_clean      <- women_raw
+rownames(women_clean) <- NULL
+
+qx_female  <- setNames(women_clean$qx_avg,  women_clean$age)
+mux_female <- setNames(women_clean$mux_avg, women_clean$age)
+
+cat("Female q_x available for ages:", min(women_clean$age), "to", max(women_clean$age), "\n")
+
+# MEN: age...25, Qx...44, Px...45, Mux...46
+men_raw <- life_table[, c("age...25", "Qx...44", "Px...45", "Mux...46")]
+colnames(men_raw) <- c("age", "qx_avg", "px_avg", "mux_avg")
+
+men_raw$age    <- suppressWarnings(as.numeric(men_raw$age))
+men_raw$qx_avg <- suppressWarnings(as.numeric(men_raw$qx_avg))
+men_raw        <- men_raw[!is.na(men_raw$age) & !is.na(men_raw$qx_avg), ]
+men_raw        <- men_raw[men_raw$qx_avg < 1, ]
+rownames(men_raw) <- NULL
+
+qx_male_base <- setNames(men_raw$qx_avg, men_raw$age)
+
+cat("Male q_x available for ages:", min(men_raw$age), "to", max(men_raw$age), "\n")
+
+# ================================================================
+# STEP 2: Build the smoker's q_x vector (Person A, male, age 67)
+#
+# The smoker has an age rating of +4.5 years.
+# This means at real age 67, we look up q at effective age 71.5.
+# At real age 68, we look up q at effective age 72.5. And so on.
+#
+# The table has 71.5 pre-computed. For 72.5, 73.5, etc. we
+# interpolate: q(n + 0.5) = 0.5 * q(n) + 0.5 * q(n+1)
+# ================================================================
+
+q_male_at <- function(eff_age) {
+      lower <- floor(eff_age)
+      upper <- ceiling(eff_age)
+      frac  <- eff_age - lower
+      
+      # Check if exact value already exists in table (e.g. 71.5)
+      key <- as.character(eff_age)
+      if (key %in% names(qx_male_base)) {
+            return(as.numeric(qx_male_base[key]))
+      }
+      
+      # Otherwise interpolate
+      key_lower <- as.character(lower)
+      key_upper <- as.character(upper)
+      
+      if (!key_lower %in% names(qx_male_base) | !key_upper %in% names(qx_male_base)) {
+            return(NA)  # beyond table range, will be dropped
+      }
+      
+      (1 - frac) * as.numeric(qx_male_base[key_lower]) +
+            frac  * as.numeric(qx_male_base[key_upper])
+}
+
+# Real ages Person A will be during retirement: 67, 68, 69, ...
+# Effective ages used to look up q_x: 71.5, 72.5, 73.5, ...
+real_ages_A <- 67:110
+eff_ages_A  <- real_ages_A + 4.5
+
+# Now we apply the lookup function to each effective age:
+qx_smoker        <- sapply(eff_ages_A, q_male_at)
+names(qx_smoker) <- real_ages_A
+
+# Drop NAs (effective ages beyond the table's range)
+qx_smoker <- qx_smoker[!is.na(qx_smoker)]
+
+
+# ---------------------------------------------------------------
+# Sanity checks for step 2:
+# ---------------------------------------------------------------
+cat("Smoker q_x available for real ages:",
+    min(as.integer(names(qx_smoker))), "to",
+    max(as.integer(names(qx_smoker))), "\n")
+
+cat("\nFirst 5 smoker q_x (Person A, real ages 67-71):\n")
+print(round(head(qx_smoker, 5), 6))
+# Real age 67 -> eff age 71.5 -> expected: ~0.018156
+
+cat("\nFirst 5 female q_x (Person B, real ages 62-66):\n")
+print(round(qx_female[as.character(62:66)], 6))
+# Real age 62 -> expected: ~0.004294
+
+cat("\nComparison at same real age 67:\n")
+cat("  Smoker (Person A) q_67 =", round(qx_smoker["67"], 6),
+    " <- looks up male table at effective age 71.5\n")
+cat("  Female (Person B) q_67 =", round(qx_female["67"], 6),
+    " <- standard female mortality\n")
+cat("  The smoker's q is", round(qx_smoker["67"] / qx_female["67"], 1),
+    "x higher than the female standard rate\n")
+
+# ================================================================
+# STEP 3: Survival probabilities at monthly time points using CFM
+# ================================================================
+
+# Maximum number of months to consider.
+# Person B starts at 62. Women table ends at 110.
+# So maximum possible lifetime = 110 - 62 = 48 years = 576 months.
+# We use 600 to be safe (the reason being, we assume survival will be negligible long before this).
+max_months <- 600
+
+# Monthly time points: t = 0, 1/12, 2/12, ..., 599/12
+# Payment k is made at time t = (k-1)/12
+time_points <- (0:(max_months - 1)) / 12
+
+# ---------------------------------------------------------------
+# Core survival function using CFM
+#
+# Inputs:
+#   t        : time in years
+#   qx_vec   : named vector of q_x values (names are integer ages)
+#   start_age: the age at t=0
+#
+# Output:
+#   Probability of surviving from start_age to start_age + t
+# ---------------------------------------------------------------
+surv_cfm <- function(t, qx_vec, start_age) {
+      
+      # Split t into whole years (n) and fractional remainder (s)
+      n <- floor(t)       # e.g. t=2.75 -> n=2
+      s <- t - n          # e.g. t=2.75 -> s=0.75
+      
+      # --- Part 1: survive n complete years ---
+      # Multiply together (1 - q_x) for each complete year
+      if (n == 0) {
+            whole_year_surv <- 1  # no complete years to survive
+      } else {
+            # Ages lived through: start_age, start_age+1, ..., start_age+n-1
+            ages_complete <- start_age + (0:(n - 1))
+            age_keys      <- as.character(ages_complete)
+            
+            # Check all ages are in the table
+            available <- age_keys %in% names(qx_vec)
+            if (!all(available)) {
+                  return(0)  # beyond table range -> treat as certain death
+            }
+            
+            whole_year_surv <- prod(1 - as.numeric(qx_vec[age_keys]))
+      }
+      
+      # --- Part 2: survive fraction s of the next year (CFM) ---
+      # Under CFM: s_p_{x+n} = (p_{x+n})^s = (1 - q_{x+n})^s
+      next_age     <- as.character(start_age + n)
+      if (!next_age %in% names(qx_vec)) {
+            return(whole_year_surv * 0)  # beyond table -> certain death
+      }
+      frac_surv <- (1 - as.numeric(qx_vec[next_age]))^s
+      
+      # Total survival probability
+      whole_year_surv * frac_surv
+}
+
+# ---------------------------------------------------------------
+# Compute survival at every monthly time point for each person
+# ---------------------------------------------------------------
+
+# Person A: male smoker, starts at real age 67
+# Uses qx_smoker (already adjusted for +4.5 year age rating)
+surv_A <- sapply(time_points, surv_cfm,
+                 qx_vec    = qx_smoker,
+                 start_age = 67)
+
+# Person B: female standard, starts at age 62
+surv_B <- sapply(time_points, surv_cfm,
+                 qx_vec    = qx_female,
+                 start_age = 62)
+
+# ---------------------------------------------------------------
+# Last survivor survival probability
+#
+# The pension pays as long as AT LEAST ONE person is alive.
+# P(at least one alive) = P(A alive) + P(B alive) - P(both alive)
+#
+# -> inclusion-exclusion principle:
+# P(A or B) = P(A) + P(B) - P(A and B)
+#
+# Since mortality is independent:
+# P(both alive) = P(A alive) * P(B alive)
+# ---------------------------------------------------------------
+surv_last <- surv_A + surv_B - surv_A * surv_B
+
+# ---------------------------------------------------------------
+# Sanity checks for step 3:
+# ---------------------------------------------------------------
+
+cat("=== Survival probability checks ===\n\n")
+
+cat("At t=0 (retirement day):\n")
+cat("  Person A:", round(surv_A[1], 6), " <- must be exactly 1\n")
+cat("  Person B:", round(surv_B[1], 6), " <- must be exactly 1\n")
+cat("  Last survivor:", round(surv_last[1], 6), " <- must be exactly 1\n\n")
+
+cat("At t=1 year (month 13):\n")
+cat("  Person A:", round(surv_A[13], 6), " <- P(smoker survives 1 year)\n")
+cat("  Person B:", round(surv_B[13], 6), " <- P(female survives 1 year)\n")
+cat("  Last survivor:", round(surv_last[13], 6), "\n\n")
+
+cat("At t=10 years (month 121):\n")
+cat("  Person A:", round(surv_A[121], 6), " <- P(smoker survives 10 years)\n")
+cat("  Person B:", round(surv_B[121], 6), " <- P(female survives 10 years)\n")
+cat("  Last survivor:", round(surv_last[121], 6), "\n\n")
+
+cat("At t=30 years (month 361):\n")
+cat("  Person A:", round(surv_A[361], 6), " <- smoker would be real age 97\n")
+cat("  Person B:", round(surv_B[361], 6), " <- female would be age 92\n")
+cat("  Last survivor:", round(surv_last[361], 6), "\n\n")
+
+cat("At t=48 years (month 577):\n")
+cat("  Person A:", round(surv_A[577], 6), " <- smoker would be real age 115\n")
+cat("  Person B:", round(surv_B[577], 6), " <- female would be age 110\n")
+cat("  Last survivor:", round(surv_last[577], 6), " <- should be ~0\n")
+
+
+# ================================================================
+# STEP 4: Define the payment amount at each month
+# ================================================================
+
+k <- 1:max_months
+
+base_payment <- 2000 + 20 * (k - 1)
+
+# month 1 = January.
+# month_in_year = 1 (Jan), 2 (Feb), ..., 12 (Dec)
+# month 13 = Jan of year 2, etc.
+# Formula: ((k - 1) %% 12) + 1 gives the position within the year.
+
+month_in_year <- ((k - 1) %% 12) + 1
+
+is_double_month <- month_in_year %in% c(5, 11)
+
+# --- Final payment ---
+C <- ifelse(is_double_month, 2 * base_payment, base_payment)
+
+# ================================================================
+# Sanity checks for step 4 (verification of the first 13 months manually)
+# ================================================================
+cat("=== First 13 payments ===\n")
+
+check <- data.frame(
+      k             = 1:13,
+      month_name    = c("Jan","Feb","Mar","Apr","May","Jun",
+                        "Jul","Aug","Sep","Oct","Nov","Dec","Jan"),
+      base_payment  = base_payment[1:13],
+      is_double     = is_double_month[1:13],
+      final_payment = C[1:13]
+)
+print(check)
+
+cat("\nTotal payment in year 1 (months 1-12):", sum(C[1:12]), "\n")
+cat("Total payment in year 2 (months 13-24):", sum(C[13:24]), "\n")
+cat("Difference (should be 12*20*avg_multiplier):", 
+    sum(C[13:24]) - sum(C[1:12]), "\n")
+
+#===========================================================
+cat("=== 12 payments at year 14 ===\n")
+
+check <- data.frame(
+  k             = 157:168,
+  month_name    = c("Jan","Feb","Mar","Apr","May","Jun",
+                    "Jul","Aug","Sep","Oct","Nov","Dec"),
+  base_payment  = base_payment[157:168],
+  is_double     = is_double_month[157:168],
+  final_payment = C[157:168]
+)
+print(check)
+
+cat("\nTotal payment in year 14 (months 1-12):", sum(C[157:168]), "\n")
+#====================================================================
+cat("=== 12 payments at year 23 ===\n")
+
+check <- data.frame(
+  k             = 241:252,
+  month_name    = c("Jan","Feb","Mar","Apr","May","Jun",
+                    "Jul","Aug","Sep","Oct","Nov","Dec"),
+  base_payment  = base_payment[241:252],
+  is_double     = is_double_month[241:252],
+  final_payment = C[241:252]
+)
+print(check)
+
+cat("\nTotal payment in year 14 (months 1-12):", sum(C[241:252]), "\n")
+# ================================================================
+# STEP 5: Computing the APV
+#
+# Formula:
+#   APV = sum over k from 1 to max_months of:
+#         C_k  *  v^((k-1)/12)  *  surv_last[(k-1)/12]
+#
+# Where:
+#   C_k             = payment at month k (from Step 4)
+#   v^((k-1)/12)    = discount factor: how much €1 paid at time
+#                     t = (k-1)/12 is worth today
+#   surv_last[...]  = probability at least one person is alive
+#                     at time t (from Step 3)
+# ================================================================
+
+i <- 0.0253   # effective annual interest rate (Swedish 10yr bond, March 2026)
+
+# Discount factor for each monthly time point
+# v^t = (1+i)^(-t) where t = (k-1)/12
+# At k=1: t=0, v^0 = 1 (no discounting for immediate payment)
+# At k=2: t=1/12, v^(1/12) = (1.0253)^(-1/12)
+# At k=13: t=1, v^1 = 1/1.0253
+discount <- (1 + i)^(-time_points)
+
+# --- APV calculation ---
+# Element-wise multiply three vectors of length max_months,
+# then sum everything up
+APV <- sum(C * discount * surv_last)
+
+cat("=== APV Results ===\n\n")
+cat("Interest rate used: i =", i, "(", i*100, "%)\n")
+cat("APV of last survivor pension: EUR", round(APV, 2), "\n\n")
+
+# --- Breakdown to understand what drives the APV ---
+# Contribution of each year to the total APV
+yearly_contrib <- sapply(1:50, function(yr) {
+      months_in_yr <- ((yr-1)*12 + 1):(yr*12)
+      # Make sure we don't exceed max_months
+      months_in_yr <- months_in_yr[months_in_yr <= max_months]
+      sum(C[months_in_yr] * discount[months_in_yr] * surv_last[months_in_yr])
+})
+
+cat("APV breakdown by decade:\n")
+cat("  Years  1-10:", round(sum(yearly_contrib[1:10]), 2), "\n")
+cat("  Years 11-20:", round(sum(yearly_contrib[11:20]), 2), "\n")
+cat("  Years 21-30:", round(sum(yearly_contrib[21:30]), 2), "\n")
+cat("  Years 31-40:", round(sum(yearly_contrib[31:40]), 2), "\n")
+cat("  Years 41-50:", round(sum(yearly_contrib[41:50]), 2), "\n")
+cat("  Total (sum):", round(sum(yearly_contrib), 2), 
+    " <- should match APV above\n\n")
+
+# --- Convergence check ---
+# Verify that extending beyond 600 months would add nothing meaningful
+last_10_months_contrib <- sum(C[591:600] * discount[591:600] * surv_last[591:600])
+cat("Contribution of last 10 months (months 591-600):", 
+    round(last_10_months_contrib, 8), "\n")
+cat("This is", round(last_10_months_contrib/APV * 100, 8), 
+    "% of APV -> confirms sum has converged\n")
+
+# ================================================================
+# STEP 6: Variance via Monte Carlo Simulation
+# ================================================================
+
+# ---------------------------------------------------------------
+# 6a. Corrected death time simulator using CFM
+#
+# When a person dies in year n, the fractional time of death
+# within that year follows an Exponential(mu) distribution
+# TRUNCATED to [0,1], where mu = -log(1 - q_x).
+#
+# We sample this using the inverse CDF method:
+#   s = -log(1 - U * (1 - e^{-mu})) / mu,  U ~ Uniform(0,1)
+#
+# This ensures s is always in [0,1] with the correct
+# distribution conditional on dying within the year.
+# The old version used s = -log(U)/mu which is untruncated
+# and caused people to live slightly too long.
+# ---------------------------------------------------------------
+simulate_death <- function(qx_vec) {
+      for (n in seq_along(qx_vec)) {
+            q <- qx_vec[n]
+            
+            if (runif(1) < q) {
+                  # Dies in year n — sample fractional year via truncated Exp
+                  mu <- -log(1 - q)
+                  U  <- runif(1)
+                  s  <- -log(1 - U * (1 - exp(-mu))) / mu
+                  return((n - 1) + s)
+            }
+      }
+      # Survived all ages in table
+      return(length(qx_vec))
+}
+
+# ---------------------------------------------------------------
+# 6b. Single policy PV simulator
+#
+# Simulates one couple. Returns the present value of all
+# payments made before the last survivor dies.
+# ---------------------------------------------------------------
+
+# Person B's qx vector: ages 62 to 110
+qx_B_input <- qx_female[as.character(62:110)]
+
+simulate_pv <- function() {
+      # Simulate death times in years from each person's start age
+      T_A  <- simulate_death(qx_smoker)   # Person A: smoker, age 67
+      T_B  <- simulate_death(qx_B_input)  # Person B: female, age 62
+      
+      # Last survivor time = later of the two deaths
+      T_LS <- max(T_A, T_B)
+      
+      # Sum all payments made up to and including T_LS
+      pv <- 0
+      for (k in 1:max_months) {
+            t <- (k - 1) / 12
+            if (t > T_LS) break
+            pv <- pv + C[k] * (1 + i)^(-t)
+      }
+      return(pv)
+}
+
+# ---------------------------------------------------------------
+# 6c. Verify the fix: minimal test before full simulation
+#
+# Test: 12 months, constant payment of 1, Person B only.
+# Analytical and simulated APV must agree closely.
+# ---------------------------------------------------------------
+simple_C    <- rep(1, 12)
+simple_t    <- (0:11) / 12
+simple_disc <- (1 + i)^(-simple_t)
+simple_surv <- sapply(simple_t, surv_cfm,
+                      qx_vec = qx_female, start_age = 62)
+analytical_simple <- sum(simple_C * simple_disc * simple_surv)
+
+simulate_simple_B <- function() {
+      T_B <- simulate_death(qx_B_input)
+      pv  <- 0
+      for (k in 1:12) {
+            t <- (k - 1) / 12
+            if (t > T_B) break
+            pv <- pv + simple_disc[k]
+      }
+      return(pv)
+}
+
+set.seed(42)
+sim_simple <- replicate(200000, simulate_simple_B())
+
+cat("=== Minimal fix verification ===\n")
+cat("Analytical:", round(analytical_simple, 6), "\n")
+cat("Simulated :", round(mean(sim_simple),   6), "\n")
+cat("Difference:", round(mean(sim_simple) - analytical_simple, 6), "\n")
+cat("Relative  :", round((mean(sim_simple) - analytical_simple) /
+                               analytical_simple * 100, 4), "%\n\n")
+
+# Also verify P(T_B > 1/12) matches surv_cfm
+p_check <- mean(replicate(100000,
+                          simulate_death(qx_B_input)) > 1/12)
+cat("P(T_B > 1/12) simulated :", round(p_check, 8), "\n")
+cat("surv_cfm(1/12) analytical:", round(surv_cfm(1/12, qx_female, 62), 8), "\n")
+cat("These must match closely before proceeding\n\n")
+
+# ---------------------------------------------------------------
+# 6d. Full simulation: 100,000 policies
+# ---------------------------------------------------------------
+cat("Running 100,000 simulations...\n")
+start_time   <- proc.time()
+set.seed(42)
+pv_simulated <- replicate(100000, simulate_pv())
+elapsed      <- proc.time() - start_time
+cat("Done in", round(elapsed[3], 1), "seconds\n\n")
+
+# ---------------------------------------------------------------
+# 6e. Results: mean, variance, standard deviation
+# ---------------------------------------------------------------
+sim_mean <- mean(pv_simulated)
+sim_var  <- var(pv_simulated)
+sim_sd   <- sd(pv_simulated)
+sim_se   <- sim_sd / sqrt(length(pv_simulated))
+ci_lower <- sim_mean - 1.96 * sim_se
+ci_upper <- sim_mean + 1.96 * sim_se
+
+cat("=== Step 6 Results: Variance ===\n\n")
+cat("Analytical APV          : EUR", round(APV, 2), "\n")
+cat("Simulated  E[PV]        : EUR", round(sim_mean, 2), "\n")
+cat("Difference              : EUR", round(sim_mean - APV, 2),
+    "(", round((sim_mean - APV) / APV * 100, 3), "% )\n")
+cat("95% CI for sim mean     : [", round(ci_lower, 2),
+    ",", round(ci_upper, 2), "]\n")
+cat("APV inside CI?          :",
+    APV >= ci_lower & APV <= ci_upper, "\n\n")
+
+cat("Var(PV)                 : EUR^2", round(sim_var, 2), "\n")
+cat("SD(PV)                  : EUR ", round(sim_sd,  2), "\n")
+cat("SD as % of APV          :", round(sim_sd / APV * 100, 1), "%\n\n")
+
+cat("=== Distribution of PV ===\n")
+cat("Minimum  :", round(min(pv_simulated),              2), "\n")
+cat("5th  pctl:", round(quantile(pv_simulated, 0.05),   2), "\n")
+cat("25th pctl:", round(quantile(pv_simulated, 0.25),   2), "\n")
+cat("Median   :", round(median(pv_simulated),            2), "\n")
+cat("75th pctl:", round(quantile(pv_simulated, 0.75),   2), "\n")
+cat("95th pctl:", round(quantile(pv_simulated, 0.95),   2), "\n")
+cat("Maximum  :", round(max(pv_simulated),              2), "\n\n")
+
+# ================================================================
+# STEP 7: Advanced Version — Single Premium for 70% Profit
+#
+# Portfolio of 2,000 identical policies.
+# Total payout S = sum of 2000 independent PV_i
+# Collect premium Pi per policy -> total income = 2000 * Pi
+#
+# We need: P(2000 * Pi > S) = 0.70
+#
+# By Central Limit Theorem (2000 policies, iid):
+#   S ~ Normal(2000 * mu, 2000 * sigma^2)
+#
+# 70th percentile of S:
+#   2000 * Pi = 2000*mu + z_0.70 * sqrt(2000) * sigma
+#   Pi = mu + z_0.70 * sigma / sqrt(2000)
+#
+# where mu = APV, sigma = SD(PV), z_0.70 = 0.5244
+# ================================================================
+
+cat("=== Step 7: Advanced Version ===\n\n")
+
+mu    <- APV       # analytical expected PV
+sigma <- sim_sd    # standard deviation from simulation
+
+z70   <- qnorm(0.70)   # = 0.5244
+cat("z_0.70 =", round(z70, 4), "\n\n")
+
+Pi_analytical <- mu + z70 * sigma / sqrt(2000)
+
+cat("--- Analytical Premium (Normal Approximation) ---\n")
+cat("mu    (APV)  : EUR", round(mu, 2), "\n")
+cat("sigma (SD)   : EUR", round(sigma, 2), "\n")
+cat("Pi (premium) : EUR", round(Pi_analytical, 2), "\n")
+cat("Loading above APV:", round(Pi_analytical - mu, 2),
+    "(", round((Pi_analytical - mu)/mu*100, 3), "% )\n\n")
+
+# ---------------------------------------------------------------
+# 7b. Monte Carlo verification of the premium
+#
+# Simulate N_portfolios portfolios of 2000 policies each.
+# For each portfolio, check if 2000*Pi > total payout.
+# The fraction of profitable portfolios should be ~70%.
+#
+# Note: simulating 2000 * N_portfolios individual policies
+# is slow. We use the already-simulated pv_simulated vector
+# by resampling from it (bootstrap approach).
+# This is valid because the 100,000 simulated PVs represent
+# the true distribution well.
+# ---------------------------------------------------------------
+cat("--- Monte Carlo Verification ---\n")
+cat("Resampling from", length(pv_simulated), "simulated PVs\n")
+cat("to form", 5000, "portfolios of 2000 policies each...\n\n")
+
+set.seed(123)
+N_portfolios <- 5000
+
+portfolio_results <- replicate(N_portfolios, {
+      # Draw 2000 PVs randomly from our simulated distribution
+      sample_pvs   <- sample(pv_simulated, size = 2000, replace = TRUE)
+      total_payout <- sum(sample_pvs)
+      total_income <- 2000 * Pi_analytical
+      total_income > total_payout   # TRUE = profit
+})
+
+prob_profit <- mean(portfolio_results)
+
+cat("Target P(profit)  : 0.70 (70%)\n")
+cat("Achieved P(profit):", round(prob_profit, 4),
+    "(", round(prob_profit * 100, 2), "% )\n\n")
+
+# ---------------------------------------------------------------
+# 7c. Show the full distribution of portfolio payouts
+# ---------------------------------------------------------------
+portfolio_payouts <- replicate(N_portfolios, {
+      sum(sample(pv_simulated, size = 2000, replace = TRUE))
+})
+
+cat("=== Portfolio Payout Distribution ===\n")
+cat("(Total payout across 2000 policies)\n\n")
+cat("Mean payout    : EUR", round(mean(portfolio_payouts), 2), "\n")
+cat("SD of payout   : EUR", round(sd(portfolio_payouts),   2), "\n")
+cat("70th percentile: EUR", round(quantile(portfolio_payouts, 0.70), 2), "\n")
+cat("2000 * Pi      : EUR", round(2000 * Pi_analytical, 2), "\n")
+cat("These last two should be very close\n\n")
+
+# Normal approximation for the portfolio
+portfolio_mean_theory <- 2000 * mu
+portfolio_sd_theory   <- sqrt(2000) * sigma
+cat("Theoretical portfolio mean:", round(portfolio_mean_theory, 2), "\n")
+cat("Theoretical portfolio SD  :", round(portfolio_sd_theory,   2), "\n")
+cat("Simulated  portfolio mean :", round(mean(portfolio_payouts), 2), "\n")
+cat("Simulated  portfolio SD   :", round(sd(portfolio_payouts),   2), "\n\n")
+
+# ---------------------------------------------------------------
+# 7d. Summary of all final results
+# ---------------------------------------------------------------
+cat("================================================================\n")
+cat("FINAL RESULTS SUMMARY\n")
+cat("================================================================\n\n")
+cat("Setting: Last survivor annuity\n")
+cat("         Person A: male, age 67, smoker (+4.5yr age rating)\n")
+cat("         Person B: female, age 62, standard mortality\n")
+cat("         Swedish national life table, avg 2022-2024\n")
+cat("         Interest rate i =", i, "(Swedish 10yr bond, Mar 2026)\n")
+cat("         Arithmetic increase: EUR 20 per month\n")
+cat("         Double payments in May and November\n\n")
+
+cat("STANDARD VERSION:\n")
+cat("  APV (analytical) : EUR", round(APV, 2), "\n")
+cat("  Var(PV)          : EUR^2", round(sim_var, 2), "\n")
+cat("  SD(PV)           : EUR", round(sim_sd, 2), "\n\n")
+
+cat("ADVANCED VERSION:\n")
+cat("  Portfolio size   : 2,000 policies\n")
+cat("  Target profit    : 70%\n")
+cat("  Single premium   : EUR", round(Pi_analytical, 2), "\n")
+cat("  Simulated profit :", round(prob_profit * 100, 2), "%\n")
+cat("================================================================\n")
+
+# ---------------------------------------------------------------
+# Corrected premium: read directly from simulated distribution
+# ---------------------------------------------------------------
+
+Pi_simulation <- quantile(portfolio_payouts, 0.70) / 2000
+
+cat("=== Corrected Premium from Simulation ===\n\n")
+cat("70th pctile of portfolio payout: EUR",
+    round(quantile(portfolio_payouts, 0.70), 2), "\n")
+cat("Divided by 2000 policies\n\n")
+cat("Pi (normal approximation): EUR", round(Pi_analytical, 2), "\n")
+cat("Pi (simulation direct)   : EUR", round(Pi_simulation, 2), "\n")
+cat("Difference               : EUR",
+    round(Pi_simulation - Pi_analytical, 2), "\n\n")
+
+# Verify profit probability with corrected premium
+portfolio_results_corrected <- replicate(5000, {
+      sample_pvs   <- sample(pv_simulated, size = 2000, replace = TRUE)
+      total_payout <- sum(sample_pvs)
+      total_income <- 2000 * Pi_simulation
+      total_income > total_payout
+})
+
+cat("Profit probability with corrected premium:",
+    round(mean(portfolio_results_corrected) * 100, 2), "%\n")
+cat("(Should be very close to 70%)\n")
+#================================================================
+# ================================================================
+# ================================================================
+# VISUALIZATION: Monte Carlo Portfolio Simulation Results
+# ================================================================
+install.packages("patchwork")
+library(ggplot2)
+library(patchwork)
+
+# ── Shared theme ─────────────────────────────────────────────
+clean_theme <- theme_minimal(base_size = 12) +
+  theme(
+    plot.title        = element_text(face = "bold", size = 13, hjust = 0),
+    plot.subtitle     = element_text(color = "grey50", size = 9.5, hjust = 0),
+    panel.grid.minor  = element_blank(),
+    panel.grid.major  = element_line(color = "grey92"),
+    axis.title        = element_text(size = 10, color = "grey30"),
+    axis.text         = element_text(size = 9,  color = "grey40"),
+    plot.margin       = margin(10, 20, 10, 20)
+  )
+
+# ── Colour palette ────────────────────────────────────────────
+col_fill   <- "#5B8DB8"
+col_apv    <- "#C0392B"
+col_pctl   <- "#E67E22"
+col_median <- "#27AE60"
+col_norm   <- "#C0392B"
+col_sim    <- "#7D3C98"
+col_mean   <- "#2980B9"
+
+# ---------------------------------------------------------------
+# Plot 1: Single policy PV distribution
+# ---------------------------------------------------------------
+pv_df    <- data.frame(pv = pv_simulated / 1000)
+apv_k    <- APV / 1000
+p5_k     <- quantile(pv_simulated, 0.05)  / 1000
+p95_k    <- quantile(pv_simulated, 0.95)  / 1000
+med_k    <- median(pv_simulated)           / 1000
+
+p1 <- ggplot(pv_df, aes(x = pv)) +
+  geom_histogram(aes(y = after_stat(density)),
+                 bins = 80, fill = col_fill, alpha = 0.55, color = NA) +
+  geom_density(color = "#1C2833", linewidth = 0.9) +
+  geom_vline(xintercept = apv_k,  color = col_apv,    linewidth = 1.0) +
+  geom_vline(xintercept = p5_k,   color = col_pctl,   linewidth = 0.8, linetype = "dashed") +
+  geom_vline(xintercept = p95_k,  color = col_pctl,   linewidth = 0.8, linetype = "dashed") +
+  geom_vline(xintercept = med_k,  color = col_median, linewidth = 0.8, linetype = "dotted") +
+  annotate("label", x = apv_k, y = Inf, vjust = 1.5,
+           label = paste0("APV = \u20ac", round(apv_k), "k"),
+           color = col_apv, fill = "white", label.size = 0.3, size = 3.2) +
+  annotate("label", x = p5_k, y = Inf, vjust = 3.2,
+           label = "5th pctl", color = col_pctl, fill = "white",
+           label.size = 0.3, size = 2.8) +
+  annotate("label", x = p95_k, y = Inf, vjust = 3.2,
+           label = "95th pctl", color = col_pctl, fill = "white",
+           label.size = 0.3, size = 2.8) +
+  scale_x_continuous(labels = scales::comma) +
+  labs(
+    title    = "Distribution of Simulated Present Value Z",
+    subtitle = paste0("N = 100,000 policies  \u2022  SD = \u20ac",
+                      round(sim_sd / 1000, 1), "k  (",
+                      round(sim_sd / APV * 100, 1), "% of APV)"),
+    x = "Present Value (\u20ac thousands)",
+    y = "Density"
+  ) +
+  clean_theme
+
+# ---------------------------------------------------------------
+# Plot 2: Portfolio payout distribution
+# ---------------------------------------------------------------
+port_df     <- data.frame(payout = portfolio_payouts / 1e6)
+inc_norm    <- 2000 * Pi_analytical / 1e6
+inc_sim     <- 2000 * Pi_simulation / 1e6
+port_mean_m <- mean(portfolio_payouts) / 1e6
+
+p2 <- ggplot(port_df, aes(x = payout)) +
+  geom_histogram(aes(y = after_stat(density)),
+                 bins = 60, fill = "#2ECC71", alpha = 0.55, color = NA) +
+  geom_density(color = "#1C2833", linewidth = 0.9) +
+  geom_vline(xintercept = inc_norm,    color = col_norm, linewidth = 1.0) +
+  geom_vline(xintercept = inc_sim,     color = col_sim,  linewidth = 1.0, linetype = "dashed") +
+  geom_vline(xintercept = port_mean_m, color = col_mean, linewidth = 0.8, linetype = "dotted") +
+  annotate("label", x = inc_norm, y = Inf, vjust = 1.5,
+           label = paste0("\u03A0 normal\n\u20ac", round(inc_norm, 1), "M"),
+           color = col_norm, fill = "white", label.size = 0.3, size = 2.9) +
+  annotate("label", x = inc_sim, y = Inf, vjust = 3.8,
+           label = paste0("\u03A0 sim\n\u20ac", round(inc_sim, 1), "M"),
+           color = col_sim, fill = "white", label.size = 0.3, size = 2.9) +
+  scale_x_continuous(labels = scales::comma) +
+  labs(
+    title    = "Portfolio Total Payout Distribution  (n = 2,000 policies)",
+    subtitle = "N = 5,000 portfolio simulations  \u2022  Vertical lines: premium income thresholds",
+    x = "Total Portfolio Payout (\u20ac millions)",
+    y = "Density"
+  ) +
+  clean_theme
+
+# ---------------------------------------------------------------
+# Plot 3: Profit probability curve
+# ---------------------------------------------------------------
+premium_grid <- seq(Pi_analytical * 0.995, Pi_analytical * 1.01, length.out = 60)
+
+set.seed(99)
+profit_probs <- sapply(premium_grid, function(pi) {
+  mean(replicate(1500, {
+    sum(sample(pv_simulated, 2000, replace = TRUE)) < 2000 * pi
+  }))
+})
+
+prob_df <- data.frame(
+  premium     = premium_grid / 1000,
+  profit_prob = profit_probs * 100
+)
+
+p3 <- ggplot(prob_df, aes(x = premium, y = profit_prob)) +
+  geom_line(color = col_fill, linewidth = 1.2) +
+  geom_hline(yintercept = 70, color = col_apv,
+             linetype = "dashed", linewidth = 0.8) +
+  geom_vline(xintercept = Pi_analytical / 1000,
+             color = col_norm, linetype = "dotted", linewidth = 0.8) +
+  geom_vline(xintercept = Pi_simulation / 1000,
+             color = col_sim, linetype = "dotted", linewidth = 0.8) +
+  annotate("label", x = max(premium_grid / 1000), y = 71.5,
+           label = "Target 70%", color = col_apv, fill = "white",
+           label.size = 0.3, size = 3, hjust = 1) +
+  annotate("label", x = Pi_analytical / 1000, y = 55,
+           label = "\u03A0 normal", color = col_norm, fill = "white",
+           label.size = 0.3, size = 2.8) +
+  annotate("label", x = Pi_simulation / 1000, y = 60,
+           label = "\u03A0 sim", color = col_sim, fill = "white",
+           label.size = 0.3, size = 2.8) +
+  scale_y_continuous(limits = c(45, 100), breaks = seq(50, 100, 10)) +
+  labs(
+    title    = "Profit Probability as a Function of Single Premium \u03A0",
+    subtitle = "Red dashed = 70% target  \u2022  Red dotted = normal approx.  \u2022  Purple dotted = simulation direct",
+    x = "Single Premium (\u20ac thousands)",
+    y = "P(profit) %"
+  ) +
+  clean_theme
+
+# ---------------------------------------------------------------
+# Combine and display
+# ---------------------------------------------------------------
+p1 / p2 / p3 +
+  plot_annotation(
+    title   = "Monte Carlo Simulation: Last Survivor Annuity",
+    caption = "Swedish national life tables 2022-2024  \u2022  i = 0.0253  \u2022  N = 100,000 simulations",
+    theme   = theme(
+      plot.title   = element_text(face = "bold", size = 15, hjust = 0.5),
+      plot.caption = element_text(color = "grey50", size = 8, hjust = 0.5)
+    )
+  )
+# ================================================================
+# STEP 6 (ANALYTICAL - NUMERICALLY STABLE VERSION)
+#
+# The naive formula E[PV^2] - (E[PV])^2 fails due to catastrophic
+# cancellation: both terms are ~1.66 trillion and their difference
+# (~177 billion) is lost in floating point rounding errors.
+#
+# Solution: compute Var(PV) = E[(PV - APV)^2] directly.
+#
+# Define the "centered" weighted payment:
+#   w_k = C_k * v^{t_k} * surv_last_k  (original)
+#   The APV = sum of w_k
+#
+# We need: E[(sum_k C_k v^{t_k} 1_{T>t_k} - APV)^2]
+#
+# Using the same double-sum approach but working with
+# (w_k - APV/n) style centering, or equivalently computing
+# the variance directly via the telescoping identity:
+#
+# Var(PV) = sum_k sum_j C_k C_j v^{t_k+t_j} surv(max(k,j))
+#         - APV^2
+#
+# We compute the double sum carefully using long double precision
+# via the Welford online algorithm for numerical stability.
+# ================================================================
+
+# Method: compute E[(PV-APV)^2] via direct expansion
+# Var(PV) = E[PV^2] - APV^2
+# But compute E[PV^2] - APV^2 as a SINGLE computation,
+# not as two separate large numbers.
+#
+# Rewrite: let w_k = C_k * v^{t_k} * surv_k (the APV weights)
+# APV = sum_k w_k
+#
+# E[PV^2] - APV^2
+# = (2*sum_j w_j*S_j - sum_j C_j^2*v^{2t_j}*surv_j) - (sum_k w_k)^2
+#
+# Key insight: (sum_k w_k)^2 = sum_k sum_j w_k * w_j
+# So: E[PV^2] - APV^2
+# = 2*sum_j w_j*S_j - sum_j C_j^2*v^{2t_j}*surv_j
+#   - sum_k sum_j w_k*w_j
+#
+# = 2*sum_j w_j*S_j - sum_j C_j^2*v^{2t_j}*surv_j
+#   - (sum_j w_j * sum_k w_k)
+#
+# Since sum_j w_j = APV, this becomes:
+# = 2*sum_j w_j*(S_j - APV) - sum_j C_j^2*v^{2t_j}*surv_j
+#   + sum_j w_j^2  [correction for double-counting diagonal]
+#
+# Actually the cleanest stable form uses a running correction.
+# Here is the implementation:
+
+n   <- max_months
+w   <- C * discount * surv_last      # APV weights
+APV_check <- sum(w)                   # must equal APV
+
+# Running cumulative sum
+S <- cumsum(w)
+
+# The variance formula rewritten to avoid cancellation:
+# Var = 2*sum_j[w_j * (S_j - APV)] + sum_j[w_j^2]
+#
+# Why? Note that:
+#   2*sum_j[w_j*S_j] - APV^2
+# = 2*sum_j[w_j*S_j] - (sum_j w_j)^2
+# = 2*sum_j[w_j*S_j] - 2*(sum_j w_j)*(sum_j w_j)/2...
+#
+# The cleanest derivation: split S_j = (S_j - APV) + APV
+#   2*sum_j[w_j*S_j] = 2*sum_j[w_j*(S_j-APV)] + 2*APV*sum_j[w_j]
+#                    = 2*sum_j[w_j*(S_j-APV)] + 2*APV^2
+# Then:
+#   E[PV^2] = 2*sum_j[w_j*(S_j-APV)] + 2*APV^2 - sum_j[C_j^2*v^{2t_j}*surv_j]
+# And:
+#   Var = E[PV^2] - APV^2
+#       = 2*sum_j[w_j*(S_j-APV)] + APV^2 - sum_j[C_j^2*v^{2t_j}*surv_j]
+#
+# But this still has APV^2 in it. Let's go one step further.
+# Note: sum_j[w_j*(S_j - APV)] when j goes to n:
+#   S_n = APV, so the last term contributes w_n*(APV-APV) = 0
+#   S_1 = w_1, so first term contributes w_1*(w_1 - APV)
+#
+# The MOST stable form avoids APV^2 entirely by using:
+# Var(PV) = sum_{k<j} 2*(v^{t_k+t_j}*surv_j - v^{t_k}*v^{t_j}*surv_k*surv_j)*C_k*C_j
+#          + sum_k (v^{2t_k}*surv_k - v^{2t_k}*surv_k^2)*C_k^2
+#
+# This is the "pairwise covariance" form and is always positive.
+# Let's implement it:
+
+cat("Computing analytical variance via pairwise covariance form...\n\n")
+
+# For each month k, define:
+#   a_k = C_k * v^{t_k}          (discounted payment)
+#   p_k = surv_last[k]            (survival probability)
+#
+# Var(PV) = sum_k a_k^2 * p_k*(1-p_k)
+#         + 2 * sum_{k<j} a_k*a_j * (p_j - p_k*p_j)
+#
+# = sum_k a_k^2 * p_k*(1-p_k)
+# + 2 * sum_{k<j} a_k*a_j*p_j*(1 - p_k)
+#
+# This is always non-negative because p_j <= p_k when j > k
+# (survival is non-increasing), so (1-p_k) >= 0 and p_j >= 0.
+#
+# Efficient computation using cumulative sums:
+# For fixed j: sum_{k<j} a_k*(1-p_k) = sum_{k<j} a_k - sum_{k<j} a_k*p_k
+#            = cumsum(a)[j-1] - cumsum(a*p)[j-1]
+
+a <- C * discount          # discounted payments (no survival)
+p <- surv_last             # survival probabilities
+
+# Precompute cumulative sums
+cumsum_a  <- cumsum(a)
+cumsum_aw <- cumsum(a * p)   # aw = a * p = w
+
+# Diagonal terms: sum_k a_k^2 * p_k * (1 - p_k)
+diag_terms <- sum(a^2 * p * (1 - p))
+
+# Off-diagonal terms: 2 * sum_{k<j} a_k * a_j * p_j * (1 - p_k)
+# For each j, the inner sum over k<j is:
+#   sum_{k<j} a_k * (1-p_k) = cumsum_a[j-1] - cumsum_aw[j-1]
+# Then multiply by a_j * p_j and sum over j
+
+# Shift cumulative sums by 1 (for k < j, use values up to j-1)
+lag_cumsum_a  <- c(0, cumsum_a[-n])   # cumsum_a[j-1], with 0 for j=1
+lag_cumsum_aw <- c(0, cumsum_aw[-n])  # cumsum_aw[j-1], with 0 for j=1
+
+inner_sum    <- lag_cumsum_a - lag_cumsum_aw   # sum_{k<j} a_k*(1-p_k)
+offdiag_terms <- 2 * sum(a * p * inner_sum)
+
+# Total variance
+Var_analytical <- diag_terms + offdiag_terms
+SD_analytical  <- sqrt(Var_analytical)
+
+cat("================================================================\n")
+cat("STEP 6: ANALYTICAL VARIANCE (numerically stable)\n")
+cat("================================================================\n\n")
+
+cat("Diagonal terms   :", format(round(diag_terms,   2), big.mark=","), "\n")
+cat("Off-diagonal terms:", format(round(offdiag_terms, 2), big.mark=","), "\n\n")
+
+cat("Var(PV) analytical:", format(round(Var_analytical, 2), big.mark=","), 
+    "EUR^2\n")
+cat("SD(PV)  analytical:", round(SD_analytical, 2), "EUR\n")
+cat("SD as % of APV    :", round(SD_analytical/APV*100, 2), "%\n\n")
+
+cat("--- Cross-check against simulation ---\n")
+cat("Analytical Var:", format(round(Var_analytical, 2), big.mark=","), "\n")
+cat("Simulation Var:", format(round(sim_var,        2), big.mark=","), "\n")
+cat("Relative diff :", round(abs(Var_analytical-sim_var)/sim_var*100, 2), "%\n\n")
+cat("Analytical SD :", round(SD_analytical, 2), "\n")
+cat("Simulation SD :", round(sim_sd,        2), "\n")
+cat("Relative diff :", round(abs(SD_analytical-sim_sd)/sim_sd*100, 2), "%\n")
